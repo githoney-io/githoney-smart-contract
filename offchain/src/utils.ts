@@ -7,6 +7,7 @@ import {
   Credential,
   Lucid,
   Network,
+  Utxo,
   fromUnit
 } from "@spacebudz/lucid";
 import {
@@ -108,12 +109,43 @@ function extractBountyIdTokenUnit(
   return bountyIdTokenUnit;
 }
 
+/**
+ * Picks the UTxOs that cover every token in `assets`, largest amount first.
+ * Lovelace is ignored: Lucid's coin selection takes care of it.
+ * @param utxos The UTxOs to pick from.
+ * @param assets The assets to cover.
+ * @returns The picked UTxOs, empty if `assets` holds no token.
+ */
+function selectTokenUtxos(utxos: Utxo[], assets: Assets): Utxo[] {
+  const selected = new Set<Utxo>();
+  for (const [unit, amount] of Object.entries(assets)) {
+    if (unit === "lovelace") continue;
+    const amountIn = (utxo: Utxo) => utxo.assets[unit] ?? 0n;
+    let covered = [...selected].reduce((sum, u) => sum + amountIn(u), 0n);
+    const candidates = utxos
+      .filter((utxo) => amountIn(utxo) > 0n && !selected.has(utxo))
+      .sort((a, b) => Number(amountIn(b) - amountIn(a)));
+    for (const utxo of candidates) {
+      if (covered >= amount) break;
+      selected.add(utxo);
+      covered += amountIn(utxo);
+    }
+    if (covered < amount) {
+      throw new Error(
+        `Not enough of token ${unit} in the wallet: ${covered} of ${amount}`
+      );
+    }
+  }
+  return [...selected];
+}
+
 export {
   validatorSettings,
   bech32ToAddressType,
   keyPairsToAddress,
   clearZeroAssets,
   extractBountyIdTokenUnit,
+  selectTokenUtxos,
   cardanoCredentialToCredential,
   cardanoStakingCredToCredential
 };

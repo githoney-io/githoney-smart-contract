@@ -4,6 +4,7 @@ import {
   GithoneyDatumSchema,
   GithoneyValidatorRedeemer
 } from "../../types";
+import { selectTokenUtxos } from "../../utils";
 import logger from "../../logger";
 
 /**
@@ -54,6 +55,9 @@ async function addRewards(
   }
 
   lucid.selectReadOnlyWallet({ address: address });
+  // Lucid counts the tokens already in the bounty as available for the deposit,
+  // so it can leave the wallet's token UTxOs out of the transaction.
+  const tokenUtxos = selectTokenUtxos(await lucid.wallet.getUtxos(), rewards);
   const now = new Date();
   const sixHoursFromNow = new Date(now.getTime() + 6 * 60 * 60 * 1000);
 
@@ -62,6 +66,7 @@ async function addRewards(
     .readFrom([settingsUtxo])
     .validTo(sixHoursFromNow.getTime())
     .collectFrom([utxo], GithoneyValidatorRedeemer.AddRewards())
+    .collectFrom(tokenUtxos)
     .payToContract(validatorAddress, { Inline: utxo.datum! }, newAssets)
     .commit();
 
