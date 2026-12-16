@@ -4,7 +4,7 @@ import {
   GithoneyDatumSchema,
   GithoneyValidatorRedeemer
 } from "../../types";
-import { selectTokenUtxos } from "../../utils";
+import { selectDepositUtxos } from "../../utils";
 import logger from "../../logger";
 
 /**
@@ -54,19 +54,27 @@ async function addRewards(
     throw new Error("Too many assets, max 15");
   }
 
-  lucid.selectReadOnlyWallet({ address: address });
+  // An instance of its own, so that selecting another wallet on the caller's
+  // while this one waits for the provider doesn't change the transaction.
+  const txLucid = new Lucid({
+    provider: lucid.provider,
+    network: lucid.network
+  }).selectReadOnlyWallet({ address });
   // Lucid counts the tokens already in the bounty as available for the deposit,
   // so it can leave the wallet's token UTxOs out of the transaction.
-  const tokenUtxos = selectTokenUtxos(await lucid.wallet.getUtxos(), rewards);
+  const walletUtxos = selectDepositUtxos(
+    await txLucid.wallet.getUtxos(),
+    rewards
+  );
   const now = new Date();
   const sixHoursFromNow = new Date(now.getTime() + 6 * 60 * 60 * 1000);
 
-  const tx = await lucid
+  const tx = await txLucid
     .newTx()
     .readFrom([settingsUtxo])
     .validTo(sixHoursFromNow.getTime())
     .collectFrom([utxo], GithoneyValidatorRedeemer.AddRewards())
-    .collectFrom(tokenUtxos)
+    .collectFrom(walletUtxos)
     .payToContract(validatorAddress, { Inline: utxo.datum! }, newAssets)
     .commit();
 

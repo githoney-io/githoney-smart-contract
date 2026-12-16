@@ -27,6 +27,7 @@ import {
   ACCOUNT_MANTAINER
 } from "../emulatorConfig";
 import { addRewards } from "../../src/operations/bounties/addRewards";
+import { selectDepositUtxos } from "../../src/utils";
 import { createBounty } from "../../src/operations/bounties/create";
 import { deploySettings } from "../../src/operations/settings/deploy";
 import { expect } from "chai";
@@ -136,10 +137,22 @@ describe("Add Rewards tests", async () => {
       lovelace: 10_000_000n
     }));
 
+    // The out refs of the collateral inputs (key 13 of the transaction body).
+    const collateralOf = (cbor: string): string[] => {
+      const [, count, items] =
+        cbor.match(
+          /0dd901028([1-3])((?:825820[0-9a-f]{64}(?:[01][0-9a-f]|18[0-9a-f]{2}))+)/
+        ) ?? [];
+      const refs =
+        items?.match(/825820[0-9a-f]{64}(?:18[0-9a-f]{2}|[01][0-9a-f])/g) ?? [];
+      return refs.slice(0, Number(count ?? 0));
+    };
+
     // Each entry of `sponsorUtxos` is one UTxO at the sponsor's address.
     const bountyWithSponsor = async (
       bountyRewards: Assets,
-      sponsorUtxos: Assets[]
+      sponsorUtxos: Assets[],
+      sponsorDatumHash?: string
     ) => {
       const testEmulator = new Emulator([
         ACCOUNT_GITHONEY,
@@ -150,7 +163,8 @@ describe("Add Rewards tests", async () => {
         },
         ...sponsorUtxos.map((assets) => ({
           address: ACCOUNT_0.address,
-          assets
+          assets,
+          outputData: sponsorDatumHash ? { Hash: sponsorDatumHash } : undefined
         }))
       ]);
       const testLucid = new Lucid({ provider: testEmulator });
@@ -181,18 +195,20 @@ describe("Add Rewards tests", async () => {
       );
       const bountyUtxo = await submit(createTx, ACCOUNT_MANTAINER.seedPhrase);
 
-      const deposit = async (rewards: Assets): Promise<Utxo> =>
-        submit(
-          await addRewards(
-            settingsUtxo,
-            bountyUtxo,
-            ACCOUNT_0.address,
-            rewards,
-            testLucid
-          ),
-          ACCOUNT_0.seedPhrase
+      // The emulator accepts a script transaction without collateral, and a node
+      // doesn't, so every deposit checks it here.
+      const deposit = async (rewards: Assets): Promise<Utxo> => {
+        const depositTx = await addRewards(
+          settingsUtxo,
+          bountyUtxo,
+          ACCOUNT_0.address,
+          rewards,
+          testLucid
         );
-      return { bountyUtxo, deposit };
+        expect(collateralOf(depositTx), "collateral inputs").to.not.be.empty;
+        return submit(depositTx, ACCOUNT_0.seedPhrase);
+      };
+      return { bountyUtxo, deposit, testEmulator, testLucid };
     };
 
     const plus = (assets: Assets, added: Assets): Assets => {
@@ -260,6 +276,192 @@ describe("Add Rewards tests", async () => {
         message = (e as Error).message;
       }
       expect(message).to.contain("Not enough").and.to.contain(tokenAUnit);
+    });
+
+    const manyTokens = (count: number): Assets =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => [
+          toUnit(
+            tokens[0].policy_id.slice(0, -2) + (10 + i),
+            fromText(`nft${i}`)
+          ),
+          1n
+        ])
+      );
+    const depositShapes: {
+      name: string;
+      bounty?: Assets;
+      wallet: Assets[];
+      reward: Assets;
+    }[] = [
+      {
+        name: "a token UTxO that pays for all but the script fee",
+        wallet: [
+          { lovelace: 1_500_000n, [tokenAUnit]: 1_000n },
+          ...adaOnlyUtxos
+        ],
+        reward: { [tokenAUnit]: 50n }
+      },
+      {
+        name: "a large ADA UTxO that also holds the token",
+        wallet: [
+          { lovelace: 1_500_000n, [tokenAUnit]: 1_000n },
+          { lovelace: 500_000_000n, [tokenAUnit]: 60n },
+          ...adaOnlyUtxos
+        ],
+        reward: { [tokenAUnit]: 50n }
+      },
+      {
+        name: "ADA and all of the token, leaving little ADA",
+        wallet: [{ lovelace: 3_000_000n, [tokenAUnit]: 100n }, ...adaOnlyUtxos],
+        reward: { lovelace: 2_000_000n, [tokenAUnit]: 100n }
+      },
+      {
+        name: "all of the token",
+        wallet: [{ lovelace: 1_200_000n, [tokenAUnit]: 100n }, ...adaOnlyUtxos],
+        reward: { [tokenAUnit]: 100n }
+      },
+      {
+        name: "a token UTxO with many other tokens",
+        wallet: [
+          { lovelace: 15_525_000n, [tokenAUnit]: 1_000n, ...manyTokens(85) },
+          ...adaOnlyUtxos
+        ],
+        reward: { [tokenAUnit]: 50n }
+      },
+      {
+        name: "ADA first and a token",
+        wallet: [
+          { lovelace: 1_200_000n, [tokenAUnit]: 1_000n },
+          ...adaOnlyUtxos
+        ],
+        reward: { lovelace: 2_000_000n, [tokenAUnit]: 50n }
+      },
+      {
+        name: "a second token that the first one's UTxO covers in part",
+        bounty: { [tokenAUnit]: 100n, [tokenBUnit]: 100n },
+        wallet: [
+          { lovelace: 1_300_000n, [tokenAUnit]: 80n, [tokenBUnit]: 60n },
+          { lovelace: 1_200_000n, [tokenBUnit]: 40n },
+          ...adaOnlyUtxos
+        ],
+        reward: { [tokenAUnit]: 70n, [tokenBUnit]: 100n }
+      }
+    ];
+    depositShapes.forEach(({ name, bounty, wallet, reward }) => {
+      it(`Add Rewards with ${name}`, async () => {
+        const { bountyUtxo, deposit } = await bountyWithSponsor(
+          bounty ?? { [tokenAUnit]: 100n },
+          wallet
+        );
+        const newBountyUtxo = await deposit(reward);
+        expect(newBountyUtxo.assets).to.deep.equal(
+          plus(bountyUtxo.assets, reward)
+        );
+      });
+    });
+
+    it("Add Rewards from UTxOs with an unpublished datum hash", async () => {
+      const { bountyUtxo, deposit } = await bountyWithSponsor(
+        { [tokenAUnit]: 100n },
+        [{ lovelace: 1_200_000n, [tokenAUnit]: 1_000n }, ...adaOnlyUtxos],
+        "ab".repeat(32)
+      );
+      const reward = { [tokenAUnit]: 50n };
+      const newBountyUtxo = await deposit(reward);
+      expect(newBountyUtxo.assets).to.deep.equal(
+        plus(bountyUtxo.assets, reward)
+      );
+    });
+
+    [{ lovelace: 2_000_000n }, { [tokenAUnit]: 50n }].forEach((reward) => {
+      it(`Add Rewards of ${Object.keys(reward)[0] === "lovelace" ? "ADA" : "a token"} while another wallet is selected`, async () => {
+        const { bountyUtxo, deposit, testEmulator, testLucid } =
+          await bountyWithSponsor({ [tokenAUnit]: 100n }, [
+            { lovelace: 1_200_000n, [tokenAUnit]: 1_000n },
+            ...adaOnlyUtxos
+          ]);
+        const otherUtxos = await testLucid.utxosAt(ACCOUNT_MANTAINER.address);
+
+        // Another request selects its wallet while this one reads the sponsor's.
+        const getUtxos = testEmulator.getUtxos.bind(testEmulator);
+        testEmulator.getUtxos = async (addressOrCredential) => {
+          testEmulator.getUtxos = getUtxos;
+          const utxos = await getUtxos(addressOrCredential);
+          testLucid.selectReadOnlyWallet({
+            address: ACCOUNT_MANTAINER.address
+          });
+          return utxos;
+        };
+        const newBountyUtxo = await deposit(reward);
+        expect(newBountyUtxo.assets).to.deep.equal(
+          plus(bountyUtxo.assets, reward)
+        );
+        expect(
+          await testLucid.utxosAt(ACCOUNT_MANTAINER.address)
+        ).to.deep.equal(otherUtxos);
+      });
+    });
+
+    describe("Selection of the wallet's UTxOs", () => {
+      const walletUtxo = (assets: Assets, outputIndex: number): Utxo => ({
+        txHash: "00".repeat(32),
+        outputIndex,
+        address: ACCOUNT_0.address,
+        assets
+      });
+
+      it("Takes the largest token UTxOs and stops when they cover", () => {
+        const utxos = [10n, 20n, 1_000n].map((amount, i) =>
+          walletUtxo({ lovelace: 20_000_000n, [tokenAUnit]: amount }, i)
+        );
+        expect(selectDepositUtxos(utxos, { [tokenAUnit]: 50n })).to.deep.equal([
+          utxos[2]
+        ]);
+      });
+
+      it("Adds no more ADA than the deposit needs", () => {
+        const utxos = [
+          walletUtxo({ lovelace: 1_200_000n, [tokenAUnit]: 100n }, 0),
+          ...[10n, 30n, 20n].map((ada, i) =>
+            walletUtxo({ lovelace: ada * 1_000_000n }, i + 1)
+          )
+        ];
+        expect(selectDepositUtxos(utxos, { [tokenAUnit]: 50n })).to.deep.equal([
+          utxos[0],
+          utxos[2]
+        ]);
+        expect(
+          selectDepositUtxos(utxos, {
+            lovelace: 35_000_000n,
+            [tokenAUnit]: 50n
+          })
+        ).to.deep.equal([utxos[0], utxos[2], utxos[3]]);
+      });
+
+      it("Doesn't count on the ADA that other tokens need", () => {
+        const utxos = [
+          walletUtxo(
+            {
+              lovelace: 15_000_000n,
+              [tokenAUnit]: 100n,
+              ...manyTokens(85)
+            },
+            0
+          ),
+          walletUtxo({ lovelace: 50_000_000n }, 1)
+        ];
+        expect(selectDepositUtxos(utxos, { [tokenAUnit]: 50n })).to.deep.equal(
+          utxos
+        );
+      });
+
+      it("Takes nothing for an ADA-only deposit", () => {
+        const utxos = [walletUtxo({ lovelace: 10_000_000n }, 0)];
+        expect(
+          selectDepositUtxos(utxos, { lovelace: 5_000_000n })
+        ).to.deep.equal([]);
+      });
     });
   });
 });

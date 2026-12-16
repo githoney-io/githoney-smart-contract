@@ -109,6 +109,12 @@ function extractBountyIdTokenUnit(
   return bountyIdTokenUnit;
 }
 
+// ADA kept aside, beyond the deposit, for the change output, the fees and the
+// minimum ADA of the bounty output.
+const SPARE_LOVELACE = 10_000_000n;
+// More than the minimum ADA that one more token adds to an output.
+const LOVELACE_PER_TOKEN = 350_000n;
+
 /**
  * Picks the UTxOs that cover every token in `assets`, largest amount first.
  * Lovelace is ignored: Lucid's coin selection takes care of it.
@@ -139,12 +145,46 @@ function selectTokenUtxos(utxos: Utxo[], assets: Assets): Utxo[] {
   return [...selected];
 }
 
+/**
+ * Picks the wallet inputs of a deposit that has tokens: the UTxOs that cover
+ * the tokens, and enough ADA for Lucid to balance in one round. When it needs
+ * another round after running the script, Lucid can leave out the collateral.
+ * @param utxos The wallet's UTxOs.
+ * @param deposit The assets to deposit.
+ * @returns The picked UTxOs, empty if `deposit` holds no token.
+ */
+function selectDepositUtxos(utxos: Utxo[], deposit: Assets): Utxo[] {
+  const selected = selectTokenUtxos(utxos, deposit);
+  if (selected.length === 0) return [];
+
+  const spareLovelace = ({ assets }: Utxo) => {
+    const tokens = Object.keys(assets).filter((unit) => unit !== "lovelace");
+    return (assets.lovelace ?? 0n) - LOVELACE_PER_TOKEN * BigInt(tokens.length);
+  };
+  const target = (deposit.lovelace ?? 0n) + SPARE_LOVELACE;
+  let spare = selected.reduce((sum, utxo) => sum + spareLovelace(utxo), 0n);
+  const candidates = utxos
+    .filter((utxo) => !selected.includes(utxo) && spareLovelace(utxo) > 0n)
+    .sort((a, b) => Number(spareLovelace(b) - spareLovelace(a)));
+  for (const utxo of candidates) {
+    if (spare >= target) break;
+    selected.push(utxo);
+    spare += spareLovelace(utxo);
+  }
+  // Lucid looks up the datum of any input with a datum hash, and fails if it was
+  // never published. Inputs from a wallet don't need it.
+  return selected.map((utxo) =>
+    utxo.datumHash ? { ...utxo, datumHash: undefined, datum: undefined } : utxo
+  );
+}
+
 export {
   validatorSettings,
   bech32ToAddressType,
   keyPairsToAddress,
   clearZeroAssets,
   extractBountyIdTokenUnit,
+  selectDepositUtxos,
   selectTokenUtxos,
   cardanoCredentialToCredential,
   cardanoStakingCredToCredential
