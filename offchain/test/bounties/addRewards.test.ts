@@ -197,7 +197,7 @@ describe("Add Rewards tests", async () => {
 
       // The emulator accepts a script transaction without collateral, and a node
       // doesn't, so every deposit checks it here.
-      const deposit = async (rewards: Assets): Promise<Utxo> => {
+      const buildDeposit = async (rewards: Assets): Promise<string> => {
         const depositTx = await addRewards(
           settingsUtxo,
           bountyUtxo,
@@ -206,9 +206,11 @@ describe("Add Rewards tests", async () => {
           testLucid
         );
         expect(collateralOf(depositTx), "collateral inputs").to.not.be.empty;
-        return submit(depositTx, ACCOUNT_0.seedPhrase);
+        return depositTx;
       };
-      return { bountyUtxo, deposit, testEmulator, testLucid };
+      const deposit = async (rewards: Assets): Promise<Utxo> =>
+        submit(await buildDeposit(rewards), ACCOUNT_0.seedPhrase);
+      return { bountyUtxo, buildDeposit, deposit, testEmulator, testLucid };
     };
 
     const plus = (assets: Assets, added: Assets): Assets => {
@@ -295,6 +297,28 @@ describe("Add Rewards tests", async () => {
           1n
         ])
       );
+    // NFTs that differ between groups, so that they add up in the change.
+    const nfts = (
+      group: number,
+      count: number,
+      policies: number,
+      nameBytes: number
+    ): Assets =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => [
+          (group * 1_000 + (i % policies)).toString(16).padStart(56, "0") +
+            i.toString(16).padStart(nameBytes * 2, "0"),
+          1n
+        ])
+      );
+    // Little ADA to spare in each, and too many tokens for one transaction.
+    const tokenHeavyWallet: Assets[] = [
+      { lovelace: 3_000_000n, [tokenAUnit]: 1_000n },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        lovelace: 11_590_000n,
+        ...nfts(i, 60, 60, 5)
+      }))
+    ];
     const depositShapes: {
       name: string;
       bounty?: Assets;
@@ -382,6 +406,64 @@ describe("Add Rewards tests", async () => {
           ...adaOnlyUtxos
         ],
         reward: { [tokenAUnit]: 70n, [tokenBUnit]: 100n }
+      },
+      {
+        name: "ADA only beside many tokens, up to what the bounty holds",
+        wallet: tokenHeavyWallet,
+        reward: { [tokenAUnit]: 50n }
+      },
+      {
+        name: "ADA only beside many tokens, above what the bounty holds",
+        wallet: tokenHeavyWallet,
+        reward: { [tokenAUnit]: 101n }
+      },
+      {
+        name: "ADA only beside many tokens with long names",
+        wallet: [
+          { lovelace: 3_000_000n, [tokenAUnit]: 1_000n },
+          ...Array.from({ length: 5 }, (_, i) => ({
+            lovelace: 10_100_000n,
+            ...nfts(i, 80, 8, 20)
+          }))
+        ],
+        reward: { [tokenAUnit]: 150n }
+      },
+      {
+        name: "UTxOs with many tokens and small ADA-only ones",
+        wallet: [
+          { lovelace: 1_200_000n, [tokenAUnit]: 1_000n },
+          ...Array.from({ length: 3 }, (_, i) => ({
+            lovelace: 22_700_000n,
+            ...nfts(i, 100, 100, 8)
+          })),
+          ...Array.from({ length: 12 }, () => ({ lovelace: 3_500_000n }))
+        ],
+        reward: { [tokenAUnit]: 150n }
+      },
+      {
+        name: "the wallet's other ADA beside NFTs with 12-byte names",
+        wallet: [
+          { lovelace: 1_200_000n, [tokenAUnit]: 100n },
+          { lovelace: 6_000_000n, ...nfts(0, 60, 1, 12) }
+        ],
+        reward: { [tokenAUnit]: 100n }
+      },
+      {
+        name: "the wallet's other ADA beside NFTs with 32-byte names",
+        wallet: [
+          { lovelace: 1_200_000n, [tokenAUnit]: 100n },
+          { lovelace: 16_200_000n, ...nfts(0, 100, 1, 32) }
+        ],
+        reward: { [tokenAUnit]: 100n }
+      },
+      {
+        name: "much ADA beside an NFT and hundreds of small UTxOs",
+        wallet: [
+          { lovelace: 1_200_000n, [tokenAUnit]: 1_000n },
+          { lovelace: 1_000_000_000n, ...nfts(0, 1, 1, 5) },
+          ...Array.from({ length: 500 }, () => ({ lovelace: 1_200_000n }))
+        ],
+        reward: { lovelace: 700_000_000n, [tokenAUnit]: 50n }
       }
     ];
     depositShapes.forEach(({ name, bounty, wallet, reward }) => {
@@ -419,8 +501,7 @@ describe("Add Rewards tests", async () => {
           ]);
         const otherUtxos = await testLucid.utxosAt(ACCOUNT_MANTAINER.address);
 
-        // Another request selects its wallet during each of the two reads of
-        // the sponsor's: the one in `addRewards` and Lucid's, when it builds.
+        // Swap the wallet on both reads.
         const getUtxos = testEmulator.getUtxos.bind(testEmulator);
         let reads = 0;
         testEmulator.getUtxos = async (addressOrCredential) => {
@@ -440,6 +521,18 @@ describe("Add Rewards tests", async () => {
           await testLucid.utxosAt(ACCOUNT_MANTAINER.address)
         ).to.deep.equal(otherUtxos);
       });
+    });
+
+    it("Add Rewards leaves the caller's wallet selected", async () => {
+      const { buildDeposit, testLucid } = await bountyWithSponsor(
+        { [tokenAUnit]: 100n },
+        [{ lovelace: 1_200_000n, [tokenAUnit]: 1_000n }, ...adaOnlyUtxos]
+      );
+      testLucid.selectReadOnlyWallet({ address: ACCOUNT_MANTAINER.address });
+      await buildDeposit({ [tokenAUnit]: 50n });
+      expect(await testLucid.wallet.address()).to.equal(
+        ACCOUNT_MANTAINER.address
+      );
     });
 
     it("Add Rewards with a provider that doesn't name its network", async () => {
@@ -521,6 +614,48 @@ describe("Add Rewards tests", async () => {
         );
       });
 
+      it("Takes the UTxOs with the most spare ADA for their size first", () => {
+        const utxos = [
+          walletUtxo({ lovelace: 1_200_000n, [tokenAUnit]: 100n }, 0),
+          walletUtxo({ lovelace: 30_000_000n, ...manyTokens(85) }, 1),
+          walletUtxo({ lovelace: 5_000_000n }, 2),
+          walletUtxo({ lovelace: 500_000_000n, ...manyTokens(1) }, 3)
+        ];
+        const reward = { [tokenAUnit]: 50n };
+        expect(selectDepositUtxos(utxos, reward)).to.deep.equal([
+          utxos[0],
+          utxos[3]
+        ]);
+        expect(selectDepositUtxos(utxos.slice(0, 3), reward)).to.deep.equal([
+          utxos[0],
+          utxos[2]
+        ]);
+      });
+
+      it("Takes UTxOs with tokens only until 3 ADA are left", () => {
+        const reward = { lovelace: 2_000_000n, [tokenAUnit]: 50n };
+        const wallet = (lovelace: bigint) => [
+          walletUtxo({ lovelace, [tokenAUnit]: 100n }, 0),
+          walletUtxo({ lovelace: 20_000_000n, ...manyTokens(1) }, 1)
+        ];
+        const enough = wallet(5_300_000n);
+        expect(selectDepositUtxos(enough, reward)).to.deep.equal([enough[0]]);
+        const short = wallet(5_100_000n);
+        expect(selectDepositUtxos(short, reward)).to.deep.equal(short);
+      });
+
+      it("Takes ADA-only UTxOs after skipping one with tokens", () => {
+        const utxos = [
+          walletUtxo({ lovelace: 5_000_000n, [tokenAUnit]: 100n }, 0),
+          walletUtxo({ lovelace: 20_000_000n, ...manyTokens(1) }, 1),
+          walletUtxo({ lovelace: 6_000_000n }, 2)
+        ];
+        expect(selectDepositUtxos(utxos, { [tokenAUnit]: 50n })).to.deep.equal([
+          utxos[0],
+          utxos[2]
+        ]);
+      });
+
       it("Takes what there is when the wallet is short of ADA", () => {
         const utxos = [
           walletUtxo({ lovelace: 6_000_000n, [tokenAUnit]: 1_000n }, 0)
@@ -532,7 +667,7 @@ describe("Add Rewards tests", async () => {
 
       it("Skips UTxOs whose ADA is all needed by their tokens", () => {
         const utxos = [
-          walletUtxo({ lovelace: 6_000_000n, [tokenAUnit]: 1_000n }, 0),
+          walletUtxo({ lovelace: 2_500_000n, [tokenAUnit]: 1_000n }, 0),
           walletUtxo({ lovelace: 7_000_000n, ...manyTokens(40) }, 1)
         ];
         expect(selectDepositUtxos(utxos, { [tokenAUnit]: 50n })).to.deep.equal([
