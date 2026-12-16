@@ -112,12 +112,36 @@ function extractBountyIdTokenUnit(
 // ADA kept aside, beyond the deposit, for the change output, the fees and the
 // minimum ADA of the bounty output.
 const SPARE_LOVELACE = 10_000_000n;
-// More than the minimum ADA that one more token adds to an output.
-const LOVELACE_PER_TOKEN = 350_000n;
+// The protocol's price for each byte of an output (`coinsPerUtxoByte`).
+const LOVELACE_PER_BYTE = 4_310n;
+
+/**
+ * The part of an output's minimum ADA that is due to its tokens. It follows
+ * their encoded size, since a flat amount per token is several times too much
+ * for small NFTs of one policy.
+ * @param assets The assets of the output.
+ * @returns The lovelace.
+ */
+function lovelaceForTokens(assets: Assets): bigint {
+  // Bytes of a CBOR integer, or of the header of a string of length `n`.
+  const headSize = (n: bigint) =>
+    n < 24n ? 1 : n < 1n << 8n ? 2 : n < 1n << 16n ? 3 : n < 1n << 32n ? 5 : 9;
+  const policies = new Set<string>();
+  let bytes = 0;
+  for (const [unit, amount] of Object.entries(assets)) {
+    if (unit === "lovelace") continue;
+    const { policyId } = fromUnit(unit);
+    policies.add(policyId);
+    const nameSize = (unit.length - policyId.length) / 2;
+    bytes += nameSize + headSize(BigInt(nameSize)) + headSize(amount);
+  }
+  // Each policy adds its 28-byte ID and up to 6 bytes of headers.
+  return LOVELACE_PER_BYTE * BigInt(bytes + 34 * policies.size);
+}
 
 /**
  * Picks the UTxOs that cover every token in `assets`, largest amount first.
- * Lovelace is ignored: Lucid's coin selection takes care of it.
+ * Lovelace is ignored: `selectDepositUtxos` adds the ADA.
  * @param utxos The UTxOs to pick from.
  * @param assets The assets to cover.
  * @returns The picked UTxOs, empty if `assets` holds no token.
@@ -157,10 +181,8 @@ function selectDepositUtxos(utxos: Utxo[], deposit: Assets): Utxo[] {
   const selected = selectTokenUtxos(utxos, deposit);
   if (selected.length === 0) return [];
 
-  const spareLovelace = ({ assets }: Utxo) => {
-    const tokens = Object.keys(assets).filter((unit) => unit !== "lovelace");
-    return (assets.lovelace ?? 0n) - LOVELACE_PER_TOKEN * BigInt(tokens.length);
-  };
+  const spareLovelace = ({ assets }: Utxo) =>
+    (assets.lovelace ?? 0n) - lovelaceForTokens(assets);
   const target = (deposit.lovelace ?? 0n) + SPARE_LOVELACE;
   let spare = selected.reduce((sum, utxo) => sum + spareLovelace(utxo), 0n);
   const candidates = utxos
